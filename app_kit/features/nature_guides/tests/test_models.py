@@ -21,6 +21,7 @@ from app_kit.tests.mixins import WithMetaApp
 
 from app_kit.models import MetaAppGenericContent
 from app_kit.features.taxon_profiles.models import TaxonProfiles, TaxonProfile
+from app_kit.features.object_classes.models import ObjectClasses, ObjectClass
 
 from taxonomy.lazy import LazyTaxonList, LazyTaxon
 from taxonomy.models import TaxonomyModelRouter
@@ -190,6 +191,49 @@ class TestMetaNode(WithNatureGuide, TenantTestCase):
         )
 
         meta_node.save()
+
+    @test_settings
+    def test_str(self):
+
+        nature_guide = self.create_nature_guide()
+
+        meta_node = MetaNode.objects.create(
+            nature_guide=nature_guide,
+            name='Oak',
+            node_type='node',
+        )
+
+        self.assertEqual(str(meta_node), 'Oak')
+
+    @test_settings
+    def test_str_with_object_class_and_morphotype(self):
+
+        nature_guide = self.create_nature_guide()
+        object_classes = ObjectClasses.objects.create('Object classes', 'en')
+
+        object_class = ObjectClass.objects.create(
+            object_classes=object_classes,
+            name='Tree',
+            scientific_name='tree',
+            category='object_class',
+        )
+
+        morphotype = ObjectClass.objects.create(
+            object_classes=object_classes,
+            name='Shrub',
+            scientific_name='shrub',
+            category='morphotype',
+        )
+
+        meta_node = MetaNode.objects.create(
+            nature_guide=nature_guide,
+            name='Oak',
+            node_type='node',
+            object_class=object_class,
+            morphotype=morphotype,
+        )
+
+        self.assertEqual(str(meta_node), 'Tree Oak (Shrub)')
 
 
 class TestNatureGuidesTaxonTree(WithMetaApp, WithNatureGuide, TenantTestCase):

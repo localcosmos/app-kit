@@ -38,6 +38,8 @@ import re
 import time
 import unicodedata
 from collections import defaultdict, deque
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from urllib.parse import quote
 
 import psycopg2
@@ -95,23 +97,29 @@ _SQL_RELATIONS = """
     ORDER BY parent_id, levelsort
 """
 
-# First image file per branch (via its information blocks), ordered by file position
+# First image file per branch, via be_tree_branch_relation_file.
+# Images are stored on the relation (parent→child edge), not on the branch node
+# itself, so we join through be_tree_branch_relation.  When a branch appears
+# under multiple parents, we pick the image from the earliest relation (lowest
+# btr.id) and lowest file_id as a deterministic tiebreaker.
 _SQL_NODE_IMAGES = """
-    SELECT DISTINCT ON (btbi.branch_id)
-        btbi.branch_id,
+    SELECT DISTINCT ON (btr.branch_id)
+        btr.branch_id,
         COALESCE(
             bfh.filename || COALESCE(substring(pf.filename from '\.[^.]*$'), ''),
             pf.filename
         ) AS filename,
+        pf.license_id,
         pf.copyrightowner,
         pf.author,
         pf.sourceurl
-    FROM be_tree_branch__tree_branch_information btbi
-    JOIN be_tree_branch_information_file btbif
-        ON btbif.information_id = btbi.information_id
-    JOIN pd_file pf ON pf.id = btbif.file_id
+    FROM be_tree_branch_relation btr
+    JOIN be_tree_branch_relation_file btrf
+        ON btrf.tree_branch_relation_id = btr.id
+    JOIN pd_file pf ON pf.id = btrf.file_id
     LEFT JOIN be_file_hash bfh ON bfh.file_id = pf.id AND bfh.deletedat IS NULL
-    ORDER BY btbi.branch_id, btbif.position
+    WHERE btr.deletedat IS NULL
+    ORDER BY btr.branch_id, btr.id, btrf.file_id
 """
 
 _SQL_SPECIES = """
@@ -119,6 +127,7 @@ _SQL_SPECIES = """
         bstb.tree_brach_id AS branch_id,
         bstb.position,
         COALESCE(bst.name, bs.sciencename) AS display_name,
+        bst.statement,
         bs.sciencename,
         COALESCE(
             bfh.filename || COALESCE(substring(pf.filename from '\.[^.]*$'), ''),
@@ -126,7 +135,8 @@ _SQL_SPECIES = """
         ) AS image_filename,
         pf.copyrightowner AS image_copyrightowner,
         pf.author AS image_author,
-        pf.sourceurl AS image_sourceurl
+        pf.sourceurl AS image_sourceurl,
+        pf.license_id AS image_license_id
     FROM be_species_tree_branch bstb
     JOIN be_species bs ON bs.id = bstb.species_id
     LEFT JOIN be_species_translation bst
@@ -149,6 +159,34 @@ def _url_encode_filename(filename):
     rather than as a decomposed base letter + combining mark (o%CC%88).
     """
     return quote(unicodedata.normalize('NFC', filename), safe='/')
+
+
+# ---------------------------------------------------------------------------
+# Licence mapping  (pd_license.id  →  content_licencing short_name + version)
+# ---------------------------------------------------------------------------
+# GFDL dual-licensed entries are mapped to their CC component.
+# None covers files where pd_file.license_id IS NULL.
+# Any id not listed falls back to the --licence / --licence-version CLI args.
+
+LICENCE_MAP = {
+    None: ('All Rights Reserved', '1.0'),
+    16:   ('CC BY-NC',    '3.0'),
+    17:   ('CC BY-SA',    '3.0'),
+    18:   ('CC0',         '1.0'),   # "C0" in DB is CC0
+    19:   ('CC BY-SA',    '2.0'),
+    20:   ('CC BY-SA',    '3.0'),   # GFDL; cc-by-sa 3.0
+    21:   ('CC BY-SA',    '3.0'),   # GFDL; cc-by-sa 3.0/2.5/2.0/1.0
+    22:   ('CC BY-SA',    '3.0'),   # GFDL; cc-by-sa 3.0/2.5
+    23:   ('CC BY-SA',    '2.5'),
+    24:   ('CC BY-SA',    '2.5'),   # GFDL; cc-by-sa 2.5
+    25:   ('CC BY-SA',    '3.0'),   # cc-by-sa 3.0/2.5 → highest
+    26:   ('CC BY-NC-SA', '3.0'),
+    27:   ('CC BY',       '2.0'),
+    28:   ('CC BY-SA',    '4.0'),
+    29:   ('CC BY',       '3.0'),
+    31:   ('CC BY-NC',    '3.0'),   # cc-by-nc (no version) → 3.0
+    32:   ('CC BY-SA',    '2.0'),   # cc-ba-sy 2.0 (typo for cc-by-sa)
+}
 
 # ---------------------------------------------------------------------------
 # Command
@@ -222,8 +260,31 @@ class Command(BaseCommand):
             help='Skip fetching and attaching imported images. Does not require --image-base-url or --user-id.',
         )
         parser.add_argument(
+            '--guide-id', default=None, type=int,
+            help=(
+                'PK of an existing NatureGuide to update (re-run / fix mode). '
+                'Skips guide creation; only creates missing nodes and fixes '
+                'species DTAI statements. --name is optional in this mode.'
+            ),
+        )
+        parser.add_argument(
+            '--fix-licences', action='store_true',
+            help=(
+                'Fix image licences on an already-imported guide using LICENCE_MAP. '
+                'Requires --guide-id and --user-id. Does not re-fetch images.'
+            ),
+        )
+        parser.add_argument(
             '--dry-run', action='store_true',
             help='Check taxon resolution and overlength node names without writing to the database',
+        )
+        parser.add_argument(
+            '--image-check-timeout', type=float, default=10.0,
+            help='Timeout in seconds for dry-run image URL checks (HEAD/GET). Default: 10',
+        )
+        parser.add_argument(
+            '--image-check-max-retry-wait', type=int, default=15,
+            help='Maximum wait in seconds for Retry-After during dry-run image checks. Default: 15',
         )
 
     # ------------------------------------------------------------------
@@ -234,6 +295,11 @@ class Command(BaseCommand):
         dry_run = options['dry_run']
         no_images = options['no_images']
         self._no_images = no_images
+        self._images_attempted = 0
+        self._images_attached = 0
+        self._http = requests.Session()
+        self._image_check_timeout = options['image_check_timeout']
+        self._image_check_max_retry_wait = options['image_check_max_retry_wait']
 
         legacy_db_config = self._get_legacy_db_config(options)
         be_conn = self._connect_legacy_db(legacy_db_config)
@@ -243,13 +309,35 @@ class Command(BaseCommand):
 
         if dry_run:
             image_base_url = options['image_base_url'].rstrip('/') if options['image_base_url'] else None
+            guide_id = options.get('guide_id')
             with schema_context(schema):
-                self._run_dry_run(be_conn, lang, image_base_url)
+                self._run_dry_run(be_conn, lang, image_base_url, guide_id=guide_id)
             be_conn.close()
+            self._http.close()
             return
 
-        if not options['name']:
-            raise CommandError('--name is required for import (omit only with --dry-run)')
+        if options.get('fix_licences'):
+            guide_id = options.get('guide_id')
+            user_id = options['user_id']
+            if not guide_id:
+                raise CommandError('--fix-licences requires --guide-id')
+            if user_id is None:
+                raise CommandError('--fix-licences requires --user-id')
+            self._licence = options['licence']
+            self._licence_version = options['licence_version']
+            with schema_context(schema):
+                try:
+                    user = User.objects.get(pk=user_id)
+                except User.DoesNotExist:
+                    raise CommandError(f'No user with id={user_id} in schema "{schema}"')
+                self._fix_image_licences(be_conn, lang, guide_id, user)
+            be_conn.close()
+            self._http.close()
+            self.stdout.write(self.style.SUCCESS('Licence fix complete.'))
+            return
+
+        if not options['name'] and not options.get('guide_id'):
+            raise CommandError('--name is required for import (omit only with --dry-run or --guide-id)')
         if options['user_id'] is None and not no_images:
             raise CommandError('--user-id is required for import (omit only with --dry-run or --no-images)')
         if not options['image_base_url'] and not no_images:
@@ -257,6 +345,7 @@ class Command(BaseCommand):
 
         image_base_url = options['image_base_url'].rstrip('/') if options['image_base_url'] else None
         guide_name = options['name']
+        guide_id = options.get('guide_id')
         user_id = options['user_id']
         self._licence = options['licence']
         self._licence_version = options['licence_version']
@@ -269,9 +358,10 @@ class Command(BaseCommand):
                 except User.DoesNotExist:
                     raise CommandError(f'No user with id={user_id} in schema "{schema}"')
 
-            self._run_import(be_conn, image_base_url, guide_name, lang, user)
+            self._run_import(be_conn, image_base_url, guide_name, lang, user, guide_id=guide_id)
 
         be_conn.close()
+        self._http.close()
         self.stdout.write(self.style.SUCCESS('Import complete.'))
 
     def _get_legacy_db_config(self, options):
@@ -309,7 +399,7 @@ class Command(BaseCommand):
 
     # ------------------------------------------------------------------
 
-    def _run_import(self, be_conn, image_base_url, guide_name, lang, user):
+    def _run_import(self, be_conn, image_base_url, guide_name, lang, user, guide_id=None):
         cur = be_conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
 
         cur.execute(_SQL_BRANCHES, {'lang': lang})
@@ -325,11 +415,13 @@ class Command(BaseCommand):
         node_images = {
             row['branch_id']: {
                 'filename': row['filename'],
+                'license_id': row['license_id'],
                 'copyrightowner': row['copyrightowner'],
                 'author': row['author'],
                 'sourceurl': row['sourceurl'],
             }
             for row in cur.fetchall()
+            if row['filename']
         }
 
         cur.execute(_SQL_SPECIES, {'lang': lang})
@@ -342,21 +434,31 @@ class Command(BaseCommand):
         root_be_id = self._find_root(raw_branches)
         self.stdout.write(f'Root branch id: {root_be_id}')
 
-        # Create NatureGuide; NatureGuideManager.create() also creates the root MetaNode/TaxonTree
-        ng = NatureGuide.objects.create(guide_name, lang)
-        root_node = ng.root_node
+        if guide_id is not None:
+            try:
+                ng = NatureGuide.objects.get(pk=guide_id)
+            except NatureGuide.DoesNotExist:
+                raise CommandError(f'No NatureGuide with pk={guide_id}')
+            root_node = ng.root_node
+            self.stdout.write(
+                f'Using existing NatureGuide "{ng}" (pk={ng.pk}) — re-run / fix mode'
+            )
+        else:
+            # Create NatureGuide; NatureGuideManager.create() also creates the root MetaNode/TaxonTree
+            ng = NatureGuide.objects.create(guide_name, lang)
+            root_node = ng.root_node
 
-        root_data = raw_branches[root_be_id]
-        root_node.meta_node.name = self._truncate_text(
-            root_data.get('title') or guide_name,
-            TEXT_LENGTH_RESTRICTIONS['MetaNode']['name'],
-            f'root branch "{root_be_id}" title',
-        )
-        if root_data.get('textnode'):
-            root_node.meta_node.description = root_data['textnode']
-        root_node.meta_node.save()
+            root_data = raw_branches[root_be_id]
+            root_node.meta_node.name = self._truncate_text(
+                root_data.get('title') or guide_name,
+                TEXT_LENGTH_RESTRICTIONS['MetaNode']['name'],
+                f'root branch "{root_be_id}" title',
+            )
+            if root_data.get('textnode'):
+                root_node.meta_node.description = root_data['textnode']
+            root_node.meta_node.save()
 
-        self.stdout.write(f'Created NatureGuide "{ng}" (pk={ng.pk})')
+            self.stdout.write(f'Created NatureGuide "{ng}" (pk={ng.pk})')
 
         branch_nodes_by_be_id = {
             root_be_id: root_node,
@@ -382,13 +484,11 @@ class Command(BaseCommand):
             parent_ng_node.meta_node.add_setting('identification_mode', IDENTIFICATION_MODE_POLYTOMOUS)
             parent_ng_node.meta_node.save()
 
-            mf = MatrixFilter(
+            mf, _mf_created = MatrixFilter.objects.get_or_create(
                 meta_node=parent_ng_node.meta_node,
-                name='Merkmale',
                 filter_type='DescriptiveTextAndImagesFilter',
-                position=0,
+                defaults={'name': 'Merkmale', 'position': 0},
             )
-            mf.save()
 
             position = 0
 
@@ -434,10 +534,28 @@ class Command(BaseCommand):
             # this correctly sets identification_mode and all NodeFilterSpace data.
             ChildrenCacheManager(parent_ng_node.meta_node).rebuild_cache()
 
+        if not self._no_images:
+            self._verify_images(ng, node_images, species_by_branch)
+
     # ------------------------------------------------------------------
 
     def _create_branch_node(self, ng, parent_ng_node, child_data, position, mf,
                             image_base_url, node_images, user):
+        # In re-run mode, return an existing node instead of creating a duplicate.
+        existing_mfs = MatrixFilterSpace.objects.filter(
+            matrix_filter__meta_node__nature_guide=ng,
+            additional_information__be_id=child_data['id'],
+        ).first()
+        if existing_mfs:
+            nfs = NodeFilterSpace.objects.filter(
+                values=existing_mfs
+            ).select_related('node').first()
+            if nfs:
+                self.stdout.write(
+                    f'  ~ node exists "{child_data.get("title")}" (be_id={child_data["id"]})'
+                )
+                return nfs.node
+
         title = self._truncate_text(
             child_data.get('title') or '',
             TEXT_LENGTH_RESTRICTIONS['MetaNode']['name'],
@@ -461,11 +579,14 @@ class Command(BaseCommand):
         child_ng_node.save(parent_ng_node)
 
         mfs = self._create_filter_space(mf, statement, position)
+        mfs.additional_information = {'be_id': child_data['id']}
+        mfs.save(update_fields=['additional_information'])
 
         if not self._no_images:
             img = node_images.get(child_data['id'])
             if img:
                 self._attach_image(image_base_url, img['filename'], user, mfs,
+                                   license_id=img['license_id'],
                                    copyrightowner=img['copyrightowner'],
                                    author=img['author'],
                                    sourceurl=img['sourceurl'])
@@ -483,6 +604,26 @@ class Command(BaseCommand):
             TEXT_LENGTH_RESTRICTIONS['MetaNode']['name'],
             f'species "{sp.get("sciencename") or "unknown"}" display_name',
         )
+        statement = sp.get('statement') or display_name
+
+        # In re-run mode: fix statement on existing node instead of creating a duplicate.
+        existing_mfs = MatrixFilterSpace.objects.filter(
+            matrix_filter__meta_node__nature_guide=ng,
+            additional_information__be_branch_id=sp['branch_id'],
+            additional_information__be_position=sp['position'],
+        ).first()
+        if existing_mfs:
+            if existing_mfs.encoded_space != statement:
+                old_statement = existing_mfs.encoded_space
+                existing_mfs.encoded_space = statement
+                existing_mfs.save(old_encoded_space=old_statement)
+                self.stdout.write(
+                    f'  ~ fixed statement for "{display_name}": '
+                    f'"{old_statement}" → "{statement}"'
+                )
+            else:
+                self.stdout.write(f'  ~ result exists "{display_name}" (statement ok)')
+            return
 
         result_meta_node = MetaNode(
             nature_guide=ng,
@@ -535,6 +676,7 @@ class Command(BaseCommand):
                     f'species "{sp.get("sciencename") or "unknown"}" preferred locale name',
                 )
                 result_meta_node.name = display_name
+                statement = sp.get('statement') or display_name
 
         result_meta_node.save()
 
@@ -545,10 +687,16 @@ class Command(BaseCommand):
         )
         result_ng_node.save(parent_ng_node)
 
-        mfs = self._create_filter_space(mf, display_name, position)
+        mfs = self._create_filter_space(mf, statement, position)
+        mfs.additional_information = {
+            'be_branch_id': sp['branch_id'],
+            'be_position': sp['position'],
+        }
+        mfs.save(update_fields=['additional_information'])
 
         if not self._no_images and sp.get('image_filename'):
             self._attach_image(image_base_url, sp['image_filename'], user, mfs,
+                               license_id=sp.get('image_license_id'),
                                copyrightowner=sp.get('image_copyrightowner'),
                                author=sp.get('image_author'),
                                sourceurl=sp.get('image_sourceurl'))
@@ -776,7 +924,7 @@ class Command(BaseCommand):
         self._morphotype_cache[cache_key] = morphotype
         return morphotype
 
-    def _run_dry_run(self, be_conn, lang, image_base_url=None):
+    def _run_dry_run(self, be_conn, lang, image_base_url=None, guide_id=None):
         cur = be_conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
         cur.execute(_SQL_BRANCHES, {'lang': lang})
         raw_branches = [dict(row) for row in cur.fetchall()]
@@ -960,11 +1108,17 @@ class Command(BaseCommand):
         if not cycle_entries:
             self.stdout.write(self.style.SUCCESS('  No cycles found in be_tree_branch_relation.'))
         else:
+            def _node_label(nid):
+                name = (raw_branches_by_id.get(nid, {}).get('title') or '').strip()
+                return f'{name} ({nid})' if name else str(nid)
+
             for cycle in cycle_entries:
-                cycle_path = ' -> '.join(str(node_id) for node_id in cycle['path'])
+                cycle_path = ' -> '.join(_node_label(nid) for nid in cycle['path'])
+                parent_label = _node_label(cycle['parent'])
+                child_label = _node_label(cycle['child'])
                 self.stdout.write(
                     self.style.ERROR(
-                        f'  - cycle edge {cycle["parent"]} -> {cycle["child"]}; path: {cycle_path}'
+                        f'  - cycle edge {parent_label} -> {child_label}; path: {cycle_path}'
                     )
                 )
 
@@ -1031,38 +1185,102 @@ class Command(BaseCommand):
                     )
                 )
 
-        all_filenames = set()
-        for img in node_images.values():
-            if img.get('filename'):
-                all_filenames.add(img['filename'])
-        for sp in species_rows:
-            if sp.get('image_filename'):
-                all_filenames.add(sp['image_filename'])
+        # Per-node image check: branch nodes get their images via
+        # be_tree_branch_relation → be_tree_branch_relation_file → pd_file
+        # (_SQL_NODE_IMAGES), while species get theirs directly from
+        # bs.tree_branch_image.  List every node that has no image in the DB
+        # and, when --image-base-url is provided, every DB-backed image that
+        # is not reachable on the remote server.
+        branches_with_db_image = [
+            (bid,
+             (raw_branches_by_id[bid].get('title') or '').strip() or str(bid),
+             node_images[bid]['filename'])
+            for bid in sorted(raw_branches_by_id)
+            if bid in node_images
+        ]
+        branches_without_db_image = [
+            (bid, (raw_branches_by_id[bid].get('title') or '').strip() or str(bid))
+            for bid in sorted(raw_branches_by_id)
+            if bid not in node_images
+        ]
+        species_with_db_image = [sp for sp in species_rows if sp.get('image_filename')]
+        # Deduplicate by sciencename: image_filename comes from be_species so
+        # every occurrence of the same species has the same value (or none).
+        species_without_db_image = sorted({
+            sp.get('sciencename') or str(sp.get('branch_id'))
+            for sp in species_rows
+            if not sp.get('image_filename')
+        })
 
-        missing_images = []
-        self.stdout.write(f'\nImage availability check ({len(all_filenames)} unique filenames in DB):')
+        total_branches = len(raw_branches_by_id)
+        self.stdout.write('\nPer-node image check:')
+        self.stdout.write(
+            f'  Branch nodes with image in DB   : {len(branches_with_db_image)}/{total_branches}'
+        )
+        self.stdout.write(
+            f'  Branch nodes without image in DB: {len(branches_without_db_image)}/{total_branches}'
+        )
+        for bid, title in branches_without_db_image:
+            self.stdout.write(self.style.WARNING(f'    no image  branch {bid} "{title}"'))
+        self.stdout.write(
+            f'  Species with image in DB   : {len(species_with_db_image)}/{len(species_rows)}'
+        )
+        self.stdout.write(
+            f'  Species without image in DB: {len(species_without_db_image)} unique sciencename(s)'
+        )
+        for name in species_without_db_image:
+            self.stdout.write(self.style.WARNING(f'    no image  species "{name}"'))
+
         if not image_base_url:
-            self.stdout.write('  Skipped — provide --image-base-url to enable this check.')
-        elif not all_filenames:
-            self.stdout.write('  No image filenames found in DB.')
+            self.stdout.write('  Remote check skipped — provide --image-base-url to enable.')
         else:
-            for filename in sorted(all_filenames):
-                ok, resolved_url = self._check_image_url(image_base_url, filename)
-                encoded_url = f'{image_base_url}/{_url_encode_filename(filename)}'
-                if ok:
-                    note = f' (resolved to {resolved_url})' if resolved_url != encoded_url else ''
-                    self.stdout.write(self.style.SUCCESS(f'  OK: {filename}{note}'))
-                else:
-                    missing_images.append(filename)
-                    self.stdout.write(self.style.ERROR(f'  MISSING: {filename}'))
-                time.sleep(0.5)
-            if missing_images:
+            url_ok_cache: dict = {}
+            remote_missing = []
+            total_unique_remote_images = len({
+                filename
+                for _, _, filename in branches_with_db_image
+            } | {
+                sp['image_filename']
+                for sp in species_with_db_image
+            })
+            checked_remote_images = 0
+
+            for bid, title, filename in branches_with_db_image:
+                if filename not in url_ok_cache:
+                    checked_remote_images += 1
+                    self.stdout.write(
+                        f'  Checking remote image {checked_remote_images}/{total_unique_remote_images}: {filename}'
+                    )
+                    url_ok_cache[filename], _ = self._check_image_url(image_base_url, filename)
+                    time.sleep(0.5)
+                if not url_ok_cache[filename]:
+                    remote_missing.append(('branch', f'{bid} "{title}"', filename))
+
+            for sp in species_with_db_image:
+                filename = sp['image_filename']
+                if filename not in url_ok_cache:
+                    checked_remote_images += 1
+                    self.stdout.write(
+                        f'  Checking remote image {checked_remote_images}/{total_unique_remote_images}: {filename}'
+                    )
+                    url_ok_cache[filename], _ = self._check_image_url(image_base_url, filename)
+                    time.sleep(0.5)
+                if not url_ok_cache[filename]:
+                    name = sp.get('display_name') or sp.get('sciencename') or str(sp.get('branch_id'))
+                    remote_missing.append(('species', name, filename))
+
+            if remote_missing:
                 self.stdout.write(self.style.ERROR(
-                    f'\n  {len(missing_images)}/{len(all_filenames)} images not accessible at {image_base_url}'
+                    f'\n  Remote check: {len(remote_missing)} node(s) have a DB image '
+                    f'not reachable at {image_base_url}:'
                 ))
+                for node_type, identifier, filename in remote_missing:
+                    self.stdout.write(self.style.ERROR(
+                        f'    not reachable  {node_type} {identifier}: {filename}'
+                    ))
             else:
                 self.stdout.write(self.style.SUCCESS(
-                    f'\n  All {len(all_filenames)} images accessible.'
+                    f'\n  Remote check: all {len(url_ok_cache)} unique image URL(s) are reachable.'
                 ))
 
         # Build species-by-branch lookup (same logic as the actual import)
@@ -1114,12 +1332,179 @@ class Command(BaseCommand):
                     )
                 )
 
-        if missing_images:
-            self.stdout.write(self.style.ERROR(
-                f'\n--- Missing images ({len(missing_images)}) ---'
-            ))
-            for filename in missing_images:
-                self.stdout.write(self.style.ERROR(f'  {filename}'))
+        if guide_id is not None:
+            self._dry_run_fix_preview(guide_id, species_rows)
+
+    def _dry_run_fix_preview(self, guide_id, species_rows):
+        """Show which DTAI statement fixes would be applied in a re-run."""
+        self.stdout.write('\nStatement fix preview (--guide-id provided):')
+        self.stdout.write('=' * 50)
+
+        try:
+            ng = NatureGuide.objects.get(pk=guide_id)
+        except NatureGuide.DoesNotExist:
+            self.stdout.write(self.style.ERROR(f'  NatureGuide pk={guide_id} not found.'))
+            return
+
+        self.stdout.write(f'  Guide: "{ng}" (pk={ng.pk})')
+
+        would_fix = []
+        already_ok = 0
+        would_create = 0
+
+        for sp in species_rows:
+            base_display_name = sp.get('display_name') or sp.get('sciencename') or 'Unknown'
+            display_name = self._truncate_text(
+                base_display_name,
+                TEXT_LENGTH_RESTRICTIONS['MetaNode']['name'],
+                f'species "{sp.get("sciencename") or "unknown"}" display_name',
+            )
+            expected = sp.get('statement') or display_name
+
+            existing_mfs = MatrixFilterSpace.objects.filter(
+                matrix_filter__meta_node__nature_guide=ng,
+                additional_information__be_branch_id=sp['branch_id'],
+                additional_information__be_position=sp['position'],
+            ).first()
+
+            if existing_mfs is None:
+                would_create += 1
+            elif existing_mfs.encoded_space != expected:
+                would_fix.append({
+                    'display_name': display_name,
+                    'current': existing_mfs.encoded_space,
+                    'expected': expected,
+                })
+            else:
+                already_ok += 1
+
+        if would_fix:
+            self.stdout.write(
+                self.style.WARNING(f'\n  Would fix {len(would_fix)} statement(s):')
+            )
+            for entry in would_fix:
+                self.stdout.write(
+                    f'  - "{entry["display_name"]}"\n'
+                    f'      current : "{entry["current"]}"\n'
+                    f'      expected: "{entry["expected"]}"'
+                )
+        else:
+            self.stdout.write(self.style.SUCCESS('\n  No statement fixes needed.'))
+
+        self.stdout.write(f'\n  Summary:')
+        self.stdout.write(f'    {already_ok} statement(s) already correct')
+        self.stdout.write(f'    {len(would_fix)} statement(s) would be fixed')
+        if would_create:
+            self.stdout.write(
+                self.style.WARNING(
+                    f'    {would_create} species node(s) not yet in the guide (would be created)'
+                )
+            )
+
+    # ------------------------------------------------------------------
+
+    def _fix_image_licences(self, be_conn, lang, guide_id, user):
+        """Update ContentLicenceRegistry entries for all images in an already-imported guide."""
+        try:
+            ng = NatureGuide.objects.get(pk=guide_id)
+        except NatureGuide.DoesNotExist:
+            raise CommandError(f'No NatureGuide with pk={guide_id}')
+
+        self.stdout.write(f'Fixing licences in "{ng}" (pk={ng.pk}) …')
+
+        cur = be_conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
+
+        cur.execute(_SQL_NODE_IMAGES)
+        branch_license_by_be_id = {row['branch_id']: row['license_id'] for row in cur.fetchall()}
+
+        cur.execute(_SQL_SPECIES, {'lang': lang})
+        # Key matches what was stored in additional_information at import time.
+        species_license_by_key = {
+            (row['branch_id'], row['position']): row['image_license_id']
+            for row in cur.fetchall()
+        }
+
+        cur.close()
+
+        fixed = 0
+        no_image = 0
+        unknown_id = 0
+
+        # --- branch nodes ---
+        branch_spaces = MatrixFilterSpace.objects.filter(
+            matrix_filter__meta_node__nature_guide=ng,
+            additional_information__has_key='be_id',
+        )
+        for mfs in branch_spaces:
+            be_id = mfs.additional_information.get('be_id')
+            content_image = mfs.image()
+            if not content_image:
+                no_image += 1
+                continue
+
+            license_id = branch_license_by_be_id.get(be_id)
+            if license_id not in LICENCE_MAP and license_id is not None:
+                self.stdout.write(
+                    self.style.WARNING(f'  Unknown license_id={license_id} for be_id={be_id}')
+                )
+                unknown_id += 1
+
+            short_name, version = LICENCE_MAP.get(license_id, (self._licence, self._licence_version))
+            try:
+                ContentLicenceRegistry.objects.register(
+                    content_image.image_store, 'source_image', user, short_name, version
+                )
+                fixed += 1
+                self.stdout.write(f'  ~ branch be_id={be_id}: {short_name} {version}')
+            except Exception as exc:
+                self.stdout.write(self.style.WARNING(f'  Could not fix be_id={be_id}: {exc}'))
+
+        # --- species (result) nodes ---
+        species_spaces = MatrixFilterSpace.objects.filter(
+            matrix_filter__meta_node__nature_guide=ng,
+            additional_information__has_key='be_branch_id',
+        )
+        for mfs in species_spaces:
+            be_branch_id = mfs.additional_information.get('be_branch_id')
+            be_position = mfs.additional_information.get('be_position')
+            content_image = mfs.image()
+            if not content_image:
+                no_image += 1
+                continue
+
+            license_id = species_license_by_key.get((be_branch_id, be_position))
+            if license_id not in LICENCE_MAP and license_id is not None:
+                self.stdout.write(
+                    self.style.WARNING(
+                        f'  Unknown license_id={license_id} for '
+                        f'be_branch_id={be_branch_id} pos={be_position}'
+                    )
+                )
+                unknown_id += 1
+
+            short_name, version = LICENCE_MAP.get(license_id, (self._licence, self._licence_version))
+            try:
+                ContentLicenceRegistry.objects.register(
+                    content_image.image_store, 'source_image', user, short_name, version
+                )
+                fixed += 1
+                self.stdout.write(
+                    f'  ~ species be_branch_id={be_branch_id} pos={be_position}: {short_name} {version}'
+                )
+            except Exception as exc:
+                self.stdout.write(
+                    self.style.WARNING(
+                        f'  Could not fix be_branch_id={be_branch_id} pos={be_position}: {exc}'
+                    )
+                )
+
+        self.stdout.write(
+            f'\nSummary: {fixed} licence(s) fixed, '
+            f'{no_image} space(s) without image skipped, '
+            f'{unknown_id} unknown licence id(s).'
+        )
+
+    # ------------------------------------------------------------------
 
     def _check_image_url(self, base_url, filename):
         """
@@ -1127,9 +1512,8 @@ class Command(BaseCommand):
         extension, also try common image extensions so that extension-less DB
         entries still resolve.  Tries HEAD first; falls back to a streaming GET
         (body never downloaded) when the server returns 405 Method Not Allowed.
-        Retries up to 3 times on 429 Too Many Requests (honouring Retry-After)
-        and on transient connection errors (exponential back-off), to handle
-        servers that temporarily drop connections under load.
+        Retries on 429 Too Many Requests (honouring Retry-After).  Connection
+        errors (e.g. TCP timeout) are reported immediately without retrying.
         Returns (accessible: bool, resolved_url: str | None).
         """
         candidates = [filename]
@@ -1140,14 +1524,19 @@ class Command(BaseCommand):
             url = f'{base_url}/{_url_encode_filename(candidate)}'
             for attempt in range(3):
                 try:
-                    resp = requests.head(url, timeout=10, allow_redirects=True)
+                    resp = self._http.head(url, timeout=self._image_check_timeout, allow_redirects=True)
                     if resp.status_code == 405:
                         # Server does not support HEAD; fall back to a streaming GET.
                         # stream=True means the body is never downloaded regardless of file size.
-                        resp = requests.get(url, timeout=10, allow_redirects=True, stream=True)
+                        resp = self._http.get(
+                            url,
+                            timeout=self._image_check_timeout,
+                            allow_redirects=True,
+                            stream=True,
+                        )
                         resp.close()
                     if resp.status_code == 429:
-                        wait = int(resp.headers.get('Retry-After', 10 * (attempt + 1)))
+                        wait = self._get_retry_wait_seconds(resp.headers.get('Retry-After'), attempt)
                         self.stdout.write(f'    Rate-limited; waiting {wait}s before retry…')
                         time.sleep(wait)
                         continue
@@ -1155,13 +1544,36 @@ class Command(BaseCommand):
                         return True, url
                     break  # definitive non-429 HTTP error; don't retry
                 except requests.RequestException as exc:
-                    if attempt < 2:
-                        wait = 10 * (attempt + 1)
-                        self.stdout.write(f'    Connection error ({exc}); waiting {wait}s before retry…')
-                        time.sleep(wait)
-                    # on the final attempt fall through to return False
+                    # For a reachability check, a connection error means the URL
+                    # is not accessible — no point retrying a TCP timeout.
+                    self.stdout.write(
+                        self.style.WARNING(f'    Connection error; url={url}: {exc}')
+                    )
+                    break
 
         return False, None
+
+    def _get_retry_wait_seconds(self, retry_after_header, attempt):
+        fallback_wait = min(10 * (attempt + 1), self._image_check_max_retry_wait)
+        if not retry_after_header:
+            return fallback_wait
+
+        parsed_wait = None
+        try:
+            parsed_wait = int(float(retry_after_header))
+        except (TypeError, ValueError):
+            retry_after_dt = parsedate_to_datetime(retry_after_header)
+            if retry_after_dt is not None:
+                if retry_after_dt.tzinfo is None:
+                    retry_after_dt = retry_after_dt.replace(tzinfo=timezone.utc)
+                parsed_wait = int((retry_after_dt - datetime.now(timezone.utc)).total_seconds())
+
+        if parsed_wait is None:
+            return fallback_wait
+
+        if parsed_wait < 0:
+            return 0
+        return min(parsed_wait, self._image_check_max_retry_wait)
 
     @staticmethod
     def _find_relation_cycles(raw_branches_by_id, relations_by_parent):
@@ -1277,14 +1689,88 @@ class Command(BaseCommand):
 
     # ------------------------------------------------------------------
 
+    def _verify_images(self, ng, node_images, species_by_branch):
+        """
+        Post-import sanity check: for every MatrixFilterSpace in this guide, call
+        mfs.image() and confirm that spaces which had a source image in the legacy
+        DB actually have one attached.  Prints a summary and lists any gaps.
+        """
+        self.stdout.write('\n--- Image verification ---')
+        self.stdout.write(
+            f'  Attempted: {self._images_attempted}  |  '
+            f'Newly attached: {self._images_attached}'
+        )
+
+        mfs_ct = ContentType.objects.get_for_model(MatrixFilterSpace)
+        all_spaces = MatrixFilterSpace.objects.filter(
+            matrix_filter__meta_node__nature_guide=ng
+        ).select_related('matrix_filter__meta_node')
+
+        # branch spaces: keyed by encoded_space (= statement text); we stored be_id
+        # in additional_information during creation — look it up to cross-reference.
+        spaces_with_image = 0
+        spaces_without_image = 0
+        missing = []
+
+        for mfs in all_spaces:
+            has_image = mfs.image() is not None
+            if has_image:
+                spaces_with_image += 1
+            else:
+                spaces_without_image += 1
+                # Determine whether a source image existed in the legacy DB for this space.
+                be_id = (mfs.additional_information or {}).get('be_id')
+                be_branch_id = (mfs.additional_information or {}).get('be_branch_id')
+                if be_id is not None and be_id in node_images:
+                    missing.append(
+                        f'  branch space "{mfs.encoded_space}" '
+                        f'(be_id={be_id}, mfs_pk={mfs.pk}): '
+                        f'legacy file={node_images[be_id]["filename"]}'
+                    )
+                elif be_branch_id is not None:
+                    sp_pos = (mfs.additional_information or {}).get('be_position')
+                    sp_list = species_by_branch.get(be_branch_id, [])
+                    sp = next(
+                        (s for s in sp_list
+                         if s.get('position') == sp_pos and s.get('image_filename')),
+                        None,
+                    )
+                    if sp:
+                        missing.append(
+                            f'  species space "{mfs.encoded_space}" '
+                            f'(be_branch_id={be_branch_id}, pos={sp_pos}, mfs_pk={mfs.pk}): '
+                            f'legacy file={sp["image_filename"]}'
+                        )
+
+        total = spaces_with_image + spaces_without_image
+        self.stdout.write(
+            f'  Spaces with image : {spaces_with_image}/{total}'
+        )
+        self.stdout.write(
+            f'  Spaces without image: {spaces_without_image}/{total}'
+        )
+
+        if missing:
+            self.stdout.write(self.style.ERROR(
+                f'\n  {len(missing)} space(s) have a legacy image but no ContentImage attached:'
+            ))
+            for line in missing:
+                self.stdout.write(self.style.ERROR(line))
+        else:
+            self.stdout.write(self.style.SUCCESS(
+                '  All spaces that had a legacy image have one attached.'
+            ))
+
+    # ------------------------------------------------------------------
+
     def _attach_image(self, base_url, filename, user, content_obj,
-                       copyrightowner=None, author=None, sourceurl=None):
+                       license_id=None, copyrightowner=None, author=None, sourceurl=None):
         if self._no_images:
             return
 
         url = f'{base_url}/{_url_encode_filename(filename)}'
         try:
-            resp = requests.get(url, timeout=30)
+            resp = self._http.get(url, timeout=30)
             resp.raise_for_status()
         except requests.RequestException as exc:
             self.stdout.write(self.style.WARNING(f'    Could not fetch {url}: {exc}'))
@@ -1302,23 +1788,32 @@ class Command(BaseCommand):
             image_store.source_image.save(f'{md5}{ext}', ContentFile(data), save=False)
             image_store.save()
 
-        creator_name = author or user.get_full_name() or user.username
-        ContentLicenceRegistry.objects.register(
-            image_store,
-            'source_image',
-            user,
-            self._licence,
-            self._licence_version,
-            creator_name=creator_name,
-            source_link=sourceurl or None,
-        )
-
+        self._images_attempted += 1
         content_type = ContentType.objects.get_for_model(content_obj.__class__)
-        ContentImage.objects.create(
+        _, created = ContentImage.objects.get_or_create(
             image_store=image_store,
             content_type=content_type,
             object_id=content_obj.pk,
         )
+        if created:
+            self._images_attached += 1
+
+        creator_name = author or user.get_full_name() or user.username
+        short_name, version = LICENCE_MAP.get(
+            license_id, (self._licence, self._licence_version)
+        )
+        try:
+            ContentLicenceRegistry.objects.register(
+                image_store,
+                'source_image',
+                user,
+                short_name,
+                version,
+                creator_name=creator_name,
+                source_link=sourceurl or None,
+            )
+        except Exception as exc:
+            self.stdout.write(self.style.WARNING(f'    Could not register licence for {filename}: {exc}'))
 
     # ------------------------------------------------------------------
 

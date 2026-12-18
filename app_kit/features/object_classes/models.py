@@ -38,6 +38,37 @@ class ObjectClasses(GenericContent):
 
     zip_import_supported = False
 
+    def bump_dependent_form_versions(self):
+        from django.contrib.contenttypes.models import ContentType
+
+        from app_kit.features.generic_forms.models import (
+            GenericFieldToGenericForm,
+            GenericForm,
+        )
+        from app_kit.models import MetaAppGenericContent
+
+        self.check_version()
+
+        object_classes_type = ContentType.objects.get_for_model(ObjectClasses)
+        app_ids = MetaAppGenericContent.objects.filter(
+            content_type=object_classes_type,
+            object_id=self.pk,
+        ).values_list('meta_app_id', flat=True)
+
+        generic_form_type = ContentType.objects.get_for_model(GenericForm)
+        generic_form_links = MetaAppGenericContent.objects.filter(
+            meta_app_id__in=app_ids,
+            content_type=generic_form_type,
+        )
+
+        generic_form_ids = GenericFieldToGenericForm.objects.filter(
+            generic_form_id__in=generic_form_links.values_list('object_id', flat=True),
+            generic_field__role__in=('morphotype', 'object_class'),
+        ).values_list('generic_form_id', flat=True)
+
+        for generic_form in GenericForm.objects.filter(pk__in=generic_form_ids).distinct():
+            generic_form.check_version()
+
     def taxa(self):
         queryset = ObjectClassTaxon.objects.filter(object_class__object_classes=self)
         return LazyTaxonList(queryset)
@@ -105,6 +136,16 @@ class ObjectClass(models.Model):
         
         return is_compatible_taxon
 
+    def save(self, *args, **kwargs):
+        super().save(*args, **kwargs)
+        self.object_classes.bump_dependent_form_versions()
+
+    def delete(self, *args, **kwargs):
+        object_classes = self.object_classes
+        result = super().delete(*args, **kwargs)
+        object_classes.bump_dependent_form_versions()
+        return result
+
 
     def __str__(self):
         return self.name
@@ -119,6 +160,16 @@ class ObjectClass(models.Model):
 class ObjectClassTaxon(ModelWithRequiredTaxon):
 
     object_class = models.ForeignKey('ObjectClass', on_delete=models.CASCADE, related_name='taxon_mappings')
+
+    def save(self, *args, **kwargs):
+        super().save(*args, **kwargs)
+        self.object_class.object_classes.bump_dependent_form_versions()
+
+    def delete(self, *args, **kwargs):
+        object_classes = self.object_class.object_classes
+        result = super().delete(*args, **kwargs)
+        object_classes.bump_dependent_form_versions()
+        return result
     
     def __str__(self):
         return f"{self.object_class.name} - {self.taxon_latname}"

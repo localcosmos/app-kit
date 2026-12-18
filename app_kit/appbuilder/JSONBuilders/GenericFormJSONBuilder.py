@@ -5,6 +5,10 @@ from app_kit.features.generic_forms.models import (GenericForm, GenericField, Ge
                                                        GenericFieldToGenericForm)
 
 from app_kit.utils import underscore_to_camelCase
+from app_kit.appbuilder.JSONBuilders.ObjectClassesJSONBuilder import (
+    build_object_class_category_json,
+)
+from app_kit.features.object_classes.models import ObjectClasses
 
 '''
     generates a json according to GenericFormJSON specification v1
@@ -105,6 +109,25 @@ class GenericFormJSONBuilder(JSONBuilder):
 
             if generic_field.options and 'datetime_mode' in generic_field.options:
                 field_dic['definition']['mode'] = generic_field.options['datetime_mode']
+
+        if generic_field.role in TAXON_EXTENSION_FIELD_ROLES:
+            object_classes_link = self.meta_app.get_generic_content_links(ObjectClasses).first()
+            if not object_classes_link:
+                raise ValueError(
+                    '{0} field requires an Object Classes feature in the app'.format(
+                        generic_field.role.replace('_', ' ').title()
+                    )
+                )
+
+            choice_set = build_object_class_category_json(
+                object_classes_link.generic_content,
+                generic_field.role,
+            )
+            field_dic['definition']['choiceSet'] = choice_set
+            field_dic['definition']['choices'] = [
+                [scientific_name, data['name']]
+                for scientific_name, data in choice_set['classes'].items()
+            ]
 
         # generate widget_attrs from options
         if generic_field.field_class in ['DecimalField', 'FloatField', 'IntegerField']:

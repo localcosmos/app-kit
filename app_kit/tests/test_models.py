@@ -746,6 +746,23 @@ class TestMetaApp(WithMetaApp, WithMedia, TenantTestCase):
         results = self.meta_app.search_taxon(searchtext_3)
         self.assertEqual(len(results), 9)
 
+        models = TaxonomyModelRouter('taxonomy.sources.col')
+        quercus = models.TaxonTreeModel.objects.get(taxon_latname='Quercus')
+        models.TaxonLocaleModel.objects.create(quercus, 'quercus duplicate test', 'en')
+
+        results = self.meta_app.search_taxon('quercus')
+        result_keys = [
+            (
+                result.get('taxon_source', result.get('taxonSource')),
+                str(result.get('name_uuid', result.get('nameUuid'))),
+                result.get('taxon_nuid', result.get('taxonNuid')),
+                result.get('taxon_latname', result.get('taxonLatname')),
+                result.get('taxon_author', result.get('taxonAuthor')),
+            )
+            for result in results
+        ]
+        self.assertEqual(len(result_keys), len(set(result_keys)))
+
 
     @test_settings
     def test_save(self):

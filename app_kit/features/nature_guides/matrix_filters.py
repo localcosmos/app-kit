@@ -285,8 +285,8 @@ class SingleSpaceFilterMixin:
 
     def get_space_identifier(self, encoded_space):
 
-        space_str = json.dumps(encoded_space, separators=(',', ':'))
-        space_b64 = base64.b64encode(space_str.encode('utf-8')).decode('utf-8')
+        space_str = json.dumps(encoded_space, ensure_ascii=True, separators=(',', ':'))
+        space_b64 = base64.urlsafe_b64encode(space_str.encode('utf-8')).decode('ascii').rstrip('=')
         space_identifier = '{0}:{1}'.format(str(self.matrix_filter.uuid), space_b64)
 
         return space_identifier
@@ -1495,7 +1495,9 @@ class TaxonFilter(SingleSpaceFilterMixin, MatrixFilterType):
 
 
     def get_taxonfilter_space_b64(self, subspace):
-        space_b64 = base64.b64encode(json.dumps(subspace, separators=(',', ':')).encode('utf-8')).decode('utf-8')
+        space_b64 = base64.urlsafe_b64encode(
+            json.dumps(subspace, ensure_ascii=True, separators=(',', ':')).encode('utf-8')
+        ).decode('ascii').rstrip('=')
 
         return space_b64
 

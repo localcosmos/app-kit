@@ -25,7 +25,8 @@ from urllib.error import HTTPError, URLError
 from app_kit.appbuilder.ContentImageBuilder import ContentImageBuilder
 
 ### FEATURES
-from app_kit.features.nature_guides.models import NatureGuide, NatureGuidesTaxonTree, MatrixFilter, MetaNode
+from app_kit.features.nature_guides.models import (NatureGuide, NatureGuidesTaxonTree, MatrixFilter, MetaNode,
+                                                   IDENTIFICATION_MODE_POLYTOMOUS)
 from app_kit.features.generic_forms.models import (GenericForm, GenericFieldToGenericForm, FIELD_ROLES,
                                                        GenericValues, DJANGO_FIELD_CLASSES)
 
@@ -878,7 +879,8 @@ class AppReleaseBuilder(AppBuilderBase):
                 continue
 
             # check for image, except for the start node
-            if not parent.meta_node.node_type == 'root':
+            if (not parent.meta_node.node_type == 'root'
+                    and parent.meta_node.identification_mode != IDENTIFICATION_MODE_POLYTOMOUS):
                 image = parent.meta_node.image()
                 if not image:
                     warning_message = _('Image is missing.')
@@ -933,11 +935,12 @@ class AppReleaseBuilder(AppBuilderBase):
             if is_active == False:
                 continue
             
-            image = ng_result.meta_node.image()
-            if not image:
-                warning_message = _('Image is missing.')
-                warning = ValidationWarning(nature_guide, ng_result, [warning_message])
-                result['warnings'].append(warning)
+            if ng_result.parent.meta_node.identification_mode != IDENTIFICATION_MODE_POLYTOMOUS:
+                image = ng_result.meta_node.image()
+                if not image:
+                    warning_message = _('Image is missing.')
+                    warning = ValidationWarning(nature_guide, ng_result, [warning_message])
+                    result['warnings'].append(warning)
         
         return result
     
@@ -1072,10 +1075,12 @@ class AppReleaseBuilder(AppBuilderBase):
                     error = ValidationError(generic_form, generic_field, [error_message])
                     result['errors'].append(error)
 
-            if generic_field.role == 'object_class':
+            if generic_field.role in ('object_class', 'morphotype'):
                 from app_kit.features.object_classes.models import ObjectClasses
                 if not self.meta_app.get_generic_content_links(ObjectClasses).exists():
-                    error_message = _('Object Class field requires an Object Classes feature in the app')
+                    error_message = _('%(role)s field requires an Object Classes feature in the app') % {
+                        'role': dict(FIELD_ROLES)[generic_field.role],
+                    }
                     error = ValidationError(generic_form, generic_field, [error_message])
                     result['errors'].append(error)
 

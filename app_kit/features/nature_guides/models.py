@@ -660,12 +660,19 @@ class MetaNode(UpdateContentImageTaxonMixin, ContentImageMixin, ModelWithTaxon):
 
     def __str__(self):
         if self.name:
-            return '{0}'.format(self.name)
-        
-        if self.taxon_latname:
-            return '{0}'.format(self.taxon_latname)
-        
-        return 'Entry {0}'.format(self.pk)
+            display_name = '{0}'.format(self.name)
+        elif self.taxon_latname:
+            display_name = '{0}'.format(self.taxon_latname)
+        else:
+            display_name = 'Entry {0}'.format(self.pk)
+
+        if self.object_class:
+            display_name = '{0} {1}'.format(self.object_class, display_name)
+
+        if self.morphotype:
+            display_name = '{0} ({1})'.format(display_name, self.morphotype)
+
+        return display_name
 
     # the requirement of copying tree branches makes unique meta node names impossible
     #class Meta:

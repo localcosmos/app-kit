@@ -399,11 +399,24 @@ class TestRangeFilter(MatrixFilterTestCommon, WithNatureGuide, WithMatrixFilters
 
         self.assertEqual(space_identifier_parts[0], str(self.matrix_filter.uuid))
 
-        encoded_space_str = base64.b64decode(space_identifier_parts[1])
+        padded_identifier = space_identifier_parts[1] + ('=' * (-len(space_identifier_parts[1]) % 4))
+        encoded_space_str = base64.urlsafe_b64decode(padded_identifier)
 
         encoded_space = json.loads(encoded_space_str)
 
         self.assertEqual(encoded_space, [-4,4])
+
+        special_identifier = self.matrix_filter.matrix_filter_type.get_space_identifier(
+            {'label': 'A/B + C', 'unicode': 'äöü'}
+        )
+        special_b64 = special_identifier.split(':', 1)[1]
+        self.assertRegex(special_b64, r'^[A-Za-z0-9_-]+$')
+
+        padded_special_b64 = special_b64 + ('=' * (-len(special_b64) % 4))
+        self.assertEqual(
+            json.loads(base64.urlsafe_b64decode(padded_special_b64)),
+            {'label': 'A/B + C', 'unicode': 'äöü'},
+        )
 
     @test_settings
     def test_get_filter_space_as_list_with_identifiers(self):
@@ -2657,7 +2670,8 @@ class TestTaxonFilter(MatrixFilterTestCommon, WithNatureGuide, WithMatrixFilters
         
         produced_encoded_space = space_list_with_identifiers[0]['encodedSpace']
 
-        decoded_space = json.loads(base64.b64decode(produced_encoded_space).decode('utf-8'))
+        padded_encoded_space = produced_encoded_space + ('=' * (-len(produced_encoded_space) % 4))
+        decoded_space = json.loads(base64.urlsafe_b64decode(padded_encoded_space).decode('utf-8'))
 
         self.assertEqual(decoded_space, animalia_filter)
 

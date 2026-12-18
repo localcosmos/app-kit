@@ -418,7 +418,7 @@ DISTRIBUTION_CHOICES = (
 class BuildAppForm(forms.Form):
 
     platforms = forms.MultipleChoiceField(label=_('Platforms'), choices=PLATFORM_CHOICES,
-                widget=forms.CheckboxSelectMultiple, initial=[c[0] for c in PLATFORM_CHOICES], required=True)
+                widget=forms.CheckboxSelectMultiple, initial=[c[0] for c in PLATFORM_CHOICES], required=False)
     '''
     #distribution = forms.ChoiceField(label=_('Distribution'), choices=DISTRIBUTION_CHOICES,
     #                    initial='appstores', help_text=_('Ad-hoc is android only. iOS is not supported.'))

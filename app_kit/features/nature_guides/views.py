@@ -696,7 +696,7 @@ class SearchForNode(MetaAppFormLanguageMixin, TemplateView):
 
 
     def get_displayed_name(self, node):
-        return node.meta_node.name
+        return str(node.meta_node)
         
         
     @method_decorator(ajax_required)

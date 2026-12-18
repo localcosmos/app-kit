@@ -2,6 +2,7 @@ from django.contrib.contenttypes.models import ContentType
 from django.http import Http404
 from django_tenants.test.cases import TenantTestCase
 from django.urls import reverse
+from uuid import uuid4
 
 from app_kit.features.object_classes.models import ObjectClass, ObjectClassTaxon
 from app_kit.features.object_classes.tests.test_models import WithObjectClasses
@@ -71,6 +72,70 @@ class TestGetObjectClasses(
 		self.assertEqual(response.context['object_classes'], self.object_classes)
 		self.assertEqual(response.context['generic_content'], self.object_classes)
 		self.assertEqual(response.context['object_class_list'].count(), 1)
+
+	@test_settings
+	def test_get_shows_taxon_source_indicators(self):
+		self.make_user_tenant_admin(self.user, self.tenant)
+		object_class = self.create_object_class('Tree class')
+
+		external_taxon = self.get_lazy_taxon('Quercus')
+		external_link = ObjectClassTaxon(object_class=object_class)
+		external_link.set_taxon(external_taxon)
+		external_link.save()
+
+		ObjectClassTaxon.objects.create(
+			object_class=object_class,
+			taxon_latname='Custom tree',
+			taxon_author=None,
+			taxon_source='taxonomy.sources.custom',
+			taxon_include_descendants=False,
+			taxon_nuid='001',
+			name_uuid=uuid4(),
+		)
+
+		response = self.tenant_client.get(self.get_url(), **AJAX_KWARGS)
+
+		self.assertContains(response, 'bg-danger')
+		self.assertContains(response, 'Taxonomic source: col')
+		self.assertContains(response, 'bg-primary')
+		self.assertContains(response, 'Taxonomic source: custom')
+
+	@test_settings
+	def test_get_shows_morphotype_empty_state(self):
+		self.make_user_tenant_admin(self.user, self.tenant)
+
+		response = self.tenant_client.get(
+			f'{self.get_url()}?category=morphotype',
+			**AJAX_KWARGS
+		)
+
+		self.assertEqual(response.status_code, 200)
+		self.assertContains(response, 'You have not created any morphotypes yet.')
+		self.assertNotContains(response, 'You have not created any object classes yet.')
+
+	@test_settings
+	def test_get_shows_category_dependent_empty_taxa_text(self):
+		self.make_user_tenant_admin(self.user, self.tenant)
+		self.create_object_class('Tree class')
+		self.create_morphotype('Leaf morphotype')
+
+		object_class_response = self.tenant_client.get(
+			f'{self.get_url()}?category=object_class',
+			**AJAX_KWARGS
+		)
+		morphotype_response = self.tenant_client.get(
+			f'{self.get_url()}?category=morphotype',
+			**AJAX_KWARGS
+		)
+
+		self.assertContains(
+			object_class_response,
+			'No taxa have been assigned to this object class yet.',
+		)
+		self.assertContains(
+			morphotype_response,
+			'No taxa have been assigned to this morphotype yet.',
+		)
 
 
 class TestManageObjectClassCreate(

@@ -1042,6 +1042,18 @@ class ObjectBasedMatrixFilter extends MatrixFilter {
       console.log("[ObjectBasedMatrixFilter] " + this.matrix_filter_type + " stringifying parsed space: " + space);
     }
 
+    if (typeof space === "object" && space !== null && space.hasOwnProperty("spaceIdentifier")) {
+      return space.spaceIdentifier;
+    }
+
+    if (typeof space === "object" && space !== null && space.hasOwnProperty("encodedSpace")) {
+      space = space.encodedSpace;
+    }
+
+    if (typeof space === "string" && space.startsWith(this.uuid + ":")) {
+      return space;
+    }
+
     // b64 encoded space identifier
     let space_identifier = btoa(JSON.stringify(space));
 
@@ -1059,6 +1071,10 @@ class ObjectBasedMatrixFilter extends MatrixFilter {
       console.log("[ObjectBasedMatrixFilter] trying to parse: " + space_str);
     }
 
+    if (typeof space_str === "string" && space_str.startsWith(this.uuid + ":")) {
+      return space_str;
+    }
+
     // first parse to ensure the identifier is equal to from_parsed
     return btoa(JSON.stringify(JSON.parse(space_str)));
   }
@@ -1069,11 +1085,27 @@ class ObjectBasedMatrixFilter extends MatrixFilter {
 
   // return thr parsed space
   get_space_from_space_identifier(space_identifier) {
-    return JSON.parse(atob(space_identifier));
+    let b64_space_identifier = space_identifier;
+    if (typeof space_identifier === "string" && space_identifier.startsWith(this.uuid + ":")) {
+      b64_space_identifier = space_identifier.split(":").slice(1).join(":");
+    }
+
+    b64_space_identifier = b64_space_identifier.replace(/-/g, "+").replace(/_/g, "/");
+    b64_space_identifier += "=".repeat((4 - b64_space_identifier.length % 4) % 4);
+
+    return JSON.parse(atob(b64_space_identifier));
   }
 
   get_space_str_from_space_identifier(space_identifier) {
-    return atob(space_identifier);
+    let b64_space_identifier = space_identifier;
+    if (typeof space_identifier === "string" && space_identifier.startsWith(this.uuid + ":")) {
+      b64_space_identifier = space_identifier.split(":").slice(1).join(":");
+    }
+
+    b64_space_identifier = b64_space_identifier.replace(/-/g, "+").replace(/_/g, "/");
+    b64_space_identifier += "=".repeat((4 - b64_space_identifier.length % 4) % 4);
+
+    return atob(b64_space_identifier);
   }
 }
 

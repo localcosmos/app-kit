@@ -25,36 +25,50 @@ class GlossaryZipImporter(GenericContentZipImporter):
         
         for row_index, row in enumerate(glossary_sheet.iter_rows(max_row=1), 1):
             
-            col_A_value = self.get_stripped_cell_value_lowercase(row[0].value)
-            col_B_value = self.get_stripped_cell_value_lowercase(row[1].value)
-            col_C_value = self.get_stripped_cell_value_lowercase(row[2].value)
-            col_D_value = self.get_stripped_cell_value_lowercase(row[3].value)
+            if len(row) < 1 or row[0].value is None:
+                self.add_cell_error(self.workbook_filename, glossary_sheet.title, 'A', 0,
+                                    _('Column "Term" (A) is missing from the header row.'))
+            else:
+                col_A_value = self.get_stripped_cell_value_lowercase(row[0].value)
+                if col_A_value != 'term':
+                    message = _('Cell content has to be "Term", not %(value)s') % {
+                        'value': row[0].value
+                    }
+                    self.add_cell_error(self.workbook_filename, glossary_sheet.title, 'A', 0, message)
 
-            if col_A_value != 'term':
-                message = _('Cell content has to be "Term", not %(value)s') % {
-                    'value': row[0].value
-                }
-                self.add_cell_error(self.workbook_filename, glossary_sheet.title, 'A', 0, message)
+            if len(row) < 2 or row[1].value is None:
+                self.add_cell_error(self.workbook_filename, glossary_sheet.title, 'B', 0,
+                                    _('Column "Synonyms (optional)" (B) is missing from the header row.'))
+            else:
+                col_B_value = self.get_stripped_cell_value_lowercase(row[1].value)
+                if col_B_value != 'synonyms (optional)':
+                    message = _('Cell content has to be "Synonyms (optional)", not %(value)s') % {
+                        'value': row[1].value
+                    }
+                    self.add_cell_error(self.workbook_filename, glossary_sheet.title, 'B', 0, message)
 
+            if len(row) < 3 or row[2].value is None:
+                self.add_cell_error(self.workbook_filename, glossary_sheet.title, 'C', 0,
+                                    _('Column "Definition" (C) is missing from the header row.'))
+            else:
+                col_C_value = self.get_stripped_cell_value_lowercase(row[2].value)
+                if col_C_value != 'definition':
+                    message = _('Cell content has to be "Definition", not %(value)s') % {
+                        'value': row[2].value
+                    }
+                    self.add_cell_error(self.workbook_filename, glossary_sheet.title, 'C', 0, message)
 
-            if col_B_value != 'synonyms (optional)':
-                message = _('Cell content has to be "Synonyms (optional)", not %(value)s') % {
-                    'value': row[1].value
-                }
-                self.add_cell_error(self.workbook_filename, glossary_sheet.title, 'B', 0, message)
-                
+            if len(row) < 4 or row[3].value is None:
+                self.add_cell_error(self.workbook_filename, glossary_sheet.title, 'D', 0,
+                                    _('Column "Category (optional)" (D) is missing from the header row.'))
+            else:
+                col_D_value = self.get_stripped_cell_value_lowercase(row[3].value)
+                if col_D_value != 'category (optional)':
+                    message = _('Cell content has to be "Category (optional)", not %(value)s') % {
+                        'value': row[3].value
+                    }
+                    self.add_cell_error(self.workbook_filename, glossary_sheet.title, 'D', 0, message)
 
-            if col_C_value != 'definition':
-                message = _('Cell content has to be "Definition", not %(value)s') % {
-                    'value' : row[2].value
-                }
-                self.add_cell_error(self.workbook_filename, glossary_sheet.title, 'C', 0, message)
-                
-            if col_D_value and col_D_value != 'category (optional)':
-                message = _('Cell content has to be "Category (optional)", not %(value)s') % {
-                    'value' : row[3].value
-                }
-                self.add_cell_error(self.workbook_filename, glossary_sheet.title, 'D', 0, message)
 
     
     def validate_content(self):

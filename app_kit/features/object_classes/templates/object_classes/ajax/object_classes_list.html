@@ -1,4 +1,4 @@
-{% load i18n static localcosmos_tags %}
+{% load i18n static localcosmos_tags app_tags %}
 {% for object_class in object_class_list %}
     <div id="ctype-{{ object_class|ctype_id}}-{{ object_class.id }}" class="col-12 col-md-6 col-lg-4 mb-3">
         <div class="card">
@@ -30,6 +30,12 @@
                         {% for taxon_link in object_class.taxa.all %}
                             <div id="ctype-{{ taxon_link|ctype_id }}-{{ taxon_link.id }}" class="d-flex align-items-center gap-1 pe-3">
                                 {{ taxon_link.taxon_latname }}
+                                {% with taxon_source=taxon_link.taxon_source|verbose_taxon_source %}
+                                <span class="d-inline-block rounded-circle flex-shrink-0 {% if taxon_link.taxon_source == 'taxonomy.sources.custom' %}bg-primary{% else %}bg-danger{% endif %}"
+                                      style="width: .6rem; height: .6rem;"
+                                      title="{% blocktrans with source=taxon_source %}Taxonomic source: {{ source }}{% endblocktrans %}"
+                                      aria-label="{% blocktrans with source=taxon_source %}Taxonomic source: {{ source }}{% endblocktrans %}"></span>
+                                {% endwith %}
                                 <a data-url="{% url 'delete_object_class_taxon' taxon_link.id %}" class="xhr" ajax-target="ModalContent">
                                     <img src="{% static 'app_kit/images/trash.svg' %}" class="phicon" alt="{% trans 'Delete' %}" />
                                 </a>
@@ -40,7 +46,11 @@
                 </div>
                 {% else %}
                     <div class="mt-2 text-muted">
-                        <em>{% trans 'No taxa have been assigned to this object class yet.' %}</em>
+                        {% if object_class.category == 'morphotype' %}
+                            <em>{% trans 'No taxa have been assigned to this morphotype yet.' %}</em>
+                        {% else %}
+                            <em>{% trans 'No taxa have been assigned to this object class yet.' %}</em>
+                        {% endif %}
                     </div>
                 {% endif %}
                 <div class="mt-2">

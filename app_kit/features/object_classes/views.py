@@ -60,6 +60,7 @@ class GetObjectClasses(ObjectClassesCommon, MetaAppMixin, TemplateView):
         context = super().get_context_data(**kwargs)
         category = self.request.GET.get('category')
         if category:
+            context['category'] = category
             context['object_class_list'] = ObjectClass.objects.filter(
                 object_classes=self.object_classes, category=category
             )
@@ -170,6 +171,7 @@ class AddObjectClassTaxon(MetaAppMixin, FormView):
         context = super().get_context_data(**kwargs)
         context['object_class'] = self.object_class
         context['object_classes'] = self.object_classes
+        context['category'] = self.object_class.category
         context['success'] = False
         return context
     

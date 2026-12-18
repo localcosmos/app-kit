@@ -17,15 +17,20 @@
 {% block script %}
 	{% if success is True %}
         <script>
-            fetch("{% url 'get_object_classes' meta_app.id object_classes.id %}", {
+            {% if category == 'morphotype' %}
+                var containerId = 'object-classes-morphotypes-container';
+            {% else %}
+                var containerId = 'object-classes-container';
+            {% endif %}
+            fetch("{% url 'get_object_classes' meta_app.id object_classes.id %}?category={{ category }}", {
                 headers: {
                     'X-Requested-With': 'XMLHttpRequest'
                 }
             })
                 .then(response => response.text())
                 .then(html => {
-                    document.getElementById("object-classes-container").innerHTML = html;
-                    ajaxify('object-classes-container');
+                    document.getElementById(containerId).innerHTML = html;
+                    ajaxify(containerId);
                     hideLargeModal();
                 });
         </script>

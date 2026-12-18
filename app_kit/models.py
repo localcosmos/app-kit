@@ -544,43 +544,27 @@ class MetaApp(ContentImageMixin, GenericContentMethodsMixin, models.Model):
             return []
 
         results = []
+        seen_result_keys = set()
 
-        # FULL TREE SEARCH
+        def append_unique(result):
 
-        full_tree = self.backbone().get_global_option('include_full_tree')
+            taxon_source = result.get('taxon_source', result.get('taxonSource'))
+            name_uuid = result.get('name_uuid', result.get('nameUuid'))
+            taxon_nuid = result.get('taxon_nuid', result.get('taxonNuid'))
+            taxon_latname = result.get('taxon_latname', result.get('taxonLatname'))
+            taxon_author = result.get('taxon_author', result.get('taxonAuthor'))
 
-        if full_tree:
-            source = full_tree
-            models = TaxonomyModelRouter(source)
+            result_key = (
+                taxon_source,
+                str(name_uuid) if name_uuid is not None else None,
+                taxon_nuid,
+                taxon_latname,
+                taxon_author,
+            )
 
-            query = models.TaxonTreeModel.objects.filter(
-                taxon_latname__istartswith=searchtext)[:limit]
-
-            for taxon in query:
-
-                lazy_taxon = LazyTaxon(instance=taxon)
-                result = lazy_taxon.as_typeahead_choice()
-
+            if result_key not in seen_result_keys:
+                seen_result_keys.add(result_key)
                 results.append(result)
-
-            if len(results) >= limit:
-                return results
-
-            rest_limit = limit - len(results)
-            vernacular_query = models.TaxonLocaleModel.objects.filter(language=language,
-                                                                      name__icontains=searchtext)[:rest_limit]
-
-            for taxon in vernacular_query:
-
-                label = taxon.name
-                lazy_taxon = LazyTaxon(instance=taxon.taxon)
-                result = lazy_taxon.as_typeahead_choice(label=label)
-
-                if result not in results:
-                    results.append(result)
-
-            if len(results) >= limit:
-                return results
 
         # FIRST: LATNAMES, direct
         # content.taxa() returns LazyTaxonList
@@ -588,7 +572,8 @@ class MetaApp(ContentImageMixin, GenericContentMethodsMixin, models.Model):
 
         taxonlist.filter(**{'taxon_latname__istartswith': searchtext})
 
-        results += taxonlist.fetch(return_type='typeahead')
+        for result in taxonlist.fetch(return_type='typeahead'):
+            append_unique(result)
 
         if len(results) >= limit:
             return results
@@ -622,8 +607,7 @@ class MetaApp(ContentImageMixin, GenericContentMethodsMixin, models.Model):
                     lazy_taxon = LazyTaxon(instance=taxon)
                     result = lazy_taxon.as_typeahead_choice()
 
-                    if result not in results:
-                        results.append(result)
+                    append_unique(result)
 
                 # NUID BASED VERNAULAR SEARCH
                 vernacular_query = models.TaxonLocaleModel.objects.filter(taxon__taxon_nuid__startswith=nuid,
@@ -635,8 +619,7 @@ class MetaApp(ContentImageMixin, GenericContentMethodsMixin, models.Model):
                     lazy_taxon = LazyTaxon(instance=taxon.taxon)
                     result = lazy_taxon.as_typeahead_choice(label=label)
 
-                    if result not in results:
-                        results.append(result)
+                    append_unique(result)
 
         if len(results) >= limit:
             return results
@@ -669,9 +652,7 @@ class MetaApp(ContentImageMixin, GenericContentMethodsMixin, models.Model):
                 lazy_taxon = LazyTaxon(instance=taxon.taxon)
                 result = lazy_taxon.as_typeahead_choice(label=label)
 
-                if result not in results:
-
-                    results.append(result)
+                append_unique(result)
 
         return results
     
